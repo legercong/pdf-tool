@@ -42,6 +42,19 @@
 而不是悄悄"处理完成"。第一次覆盖前会把最初的原文件存进 `backup/`，之后同一批文件可以换参数反复重做，
 不会在上次的结果上叠加。
 
+4.2.3 修掉了一种更讨厌的占用——**自己占自己**。列表里有文件时缩放预览一直开着 pymupdf 句柄，而 pymupdf
+的句柄共享读、共享写，**不共享删除**：于是 `open(path,'r+b')` 的预检会成功（于是放行整批），到 `os.replace`
+改名那步才 WinError 5，`os.rename` 让路再 WinError 32，结果就是"四步全成功、源文件一个没写进去"，
+而且只影响预览开着的那一本（列表第一本）。现在勾了"替换源文件"（或成品与源文件同名）会在开工前主动
+关掉自家预览、日志留一行"已临时关闭缩放预览"，处理途中触发的预览刷新也一并挡掉，跑完自动恢复；
+原子改名失败就退到**就地分块写入**（1MB 一块，写完 `flush` + `os.fsync` + 比长度），再不行才用 `backup/`
+还原，失败原因按真实 WinError 记录，不再只报一句"没写进去"。
+
+别想着用探测句柄提前判断"能不能改名"：`CreateFileW(DELETE, FILE_SHARE_ALL)` 四种共享组合实测全部误判
+（真会失败时照样报"不占用"），写回可行性只能真试一次再兜底。
+自检：`python _probe_preview_selflock.py`（六个场景，含"预览没关也能写回""真被外部占住仍能拦住"）、
+`python _probe_pipeline_selflock_e2e.py`（把 4.2.2 那个"1/1 成功却没写回"的现场端到端复现一遍）。
+
 ## 界面清晰度与屏幕适配
 
 界面文字统一走 `ui_dpi`：字体是**微软雅黑 UI**（Win10/11 桌面 UI 字体），字号按**整数物理像素**下发。
@@ -81,7 +94,7 @@
 ## 安装与运行
 
 拿代码：仓库页绿色 `Code` → `Download ZIP`，或者下某个版本标签的源码包
-（例如 [v4.2.2](https://github.com/legercong/pdf-tool/archive/refs/tags/v4.2.2.zip)）；也可以用 git：
+（例如 [v4.2.3](https://github.com/legercong/pdf-tool/archive/refs/tags/v4.2.3.zip)）；也可以用 git：
 
 ```bash
 git clone https://github.com/legercong/pdf-tool.git
@@ -100,7 +113,7 @@ Windows 上想不开控制台窗口就用 `pythonw main.py`。拖拽进窗口需
 
 ## 打包发布（目标机不装 Python）
 
-不想折腾环境的，直接下 [v4.2.2 Release](https://github.com/legercong/pdf-tool/releases/tag/v4.2.2) 里附带的 `PDF-Tool-4.2.2-portable.zip`，解压双击 `PDF Tool.exe` 就能用
+不想折腾环境的，直接下 [v4.2.3 Release](https://github.com/legercong/pdf-tool/releases/tag/v4.2.3) 里附带的 `PDF-Tool-4.2.3-portable.zip`，解压双击 `PDF Tool.exe` 就能用
 （Windows 10/11 64 位，第一次打开要在 SmartScreen 上点「更多信息 → 仍要运行」）。下面是怎么自己从源码打一份。
 
 仓库带了 PyInstaller 配置，一条命令出免安装的文件夹版：
@@ -148,7 +161,9 @@ dist\smoke\smoke.exe "某个真件.pdf"
 - 组合处理里"这一步没活干"的书照样交付；
 - 界面排版在窗口里不裁切（`_probe_ui_layout.py`，本机）；
 - 1080p/2K × 100%~150% 五种屏幕组合下窗口、预览、字号都落在该落的地方（`_verify_ui_scale.py`）；
-- 点 X 的"退出 / 收进托盘"询问与记住行为（`_probe_close_ask.py`，五个场景各起一个子进程模拟重启）。
+- 点 X 的"退出 / 收进托盘"询问与记住行为（`_probe_close_ask.py`，五个场景各起一个子进程模拟重启）；
+- 替换源文件时自家缩放预览不挡路（`_probe_preview_selflock.py` 六个场景，再用
+  `_probe_pipeline_selflock_e2e.py` 把"旋转→尺寸→去页码→缩放"整条链路的写回端到端跑一遍）。
 
 打包相关的两个是通用的，可以跟着改一起跑：`_verify_frozen_paths.py`（拦截 PowerShell，验冻结/源码两个分支的
 快捷方式目标和 `backup/` 落点）、`_frozen_smoke.py`（配合 `_smoke.spec`，见上一节；里面「界面缩放」一项

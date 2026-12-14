@@ -881,6 +881,11 @@ class PDFPageNumberRemoverGUI:
         self._preview_total_pages = 0
         self._preview_photo = None  # 保持引用防止GC
         self._preview_update_job = None  # 防抖定时器
+        # 这一趟处理会不会动到列表里的源文件本身（勾了替换源文件 / 输出目录就是源文件目录）
+        self._touching_source = False
+        # 为释放占用而临时关掉的预览，跑完要补回来
+        self._preview_reopen_pending = False
+        self._last_over_error = None
 
         # --- 页面范围选择卡片 ---
         self.card_page_range = tk.Frame(self.scroll_frame, bg=Theme.BG_CARD, highlightthickness=1,
@@ -2483,6 +2488,46 @@ class PDFPageNumberRemoverGUI:
             return False
         return self._write_block(path) is None
 
+    def _inplace_overwrite(self, src: str, dst: str):
+        """改不了名时的兜底：把产物内容整块灌回源文件，不去动它的文件名
+
+        对方共享了写（本程序的预览、多数 PDF 库都是这么开的）就能走这条路。它不是原子
+        操作，所以只在改名换不上时用，且调用方必须先留好可回退的原件。
+        """
+        size = os.path.getsize(src)
+        written = 0
+        with open(src, "rb") as fr, open(dst, "r+b") as fw:
+            while True:
+                chunk = fr.read(1 << 20)
+                if not chunk:
+                    break
+                fw.write(chunk)
+                written += len(chunk)
+            fw.flush()
+            os.fsync(fw.fileno())
+            fw.truncate(written)
+        if os.path.getsize(dst) != size:
+            raise OSError("就地写回之后长度和产物对不上")
+
+    def _release_self_handles(self) -> bool:
+        """放开本程序自己占着的文件句柄：关掉缩放预览的文档，再回收没 close 的 pymupdf
+
+        组合处理勾了"对齐缩放"时 _preview_doc 一直开着列表第一本源文件，那份句柄不共享
+        删除，写回时 os.replace 和改名全失败——等于自己把自己锁死。
+        返回 True 表示确实关掉了预览（跑完要补回来）。
+        """
+        had = self._preview_doc is not None
+        if had:
+            self._close_preview_doc()
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+        if had:
+            self._preview_reopen_pending = True
+        return had
+
     def _warn_files_locked(self, busy: List[tuple]):
         names = "\n".join("  · " + os.path.basename(p) for p, _w in busy[:8])
         if len(busy) > 8:
@@ -2584,6 +2629,12 @@ class PDFPageNumberRemoverGUI:
         if "pdf_scale" not in self._get_selected_funcs():
             return
 
+        # 这一批要写回源文件时别开预览：pymupdf 那份句柄不共享删除，
+        # 会让自己的写回（改名 / os.replace）全失败，跑完再自动恢复
+        if self.is_processing and self._touching_source:
+            self._preview_reopen_pending = True
+            return
+
         # 关闭旧文档
         self._close_preview_doc()
 
@@ -2661,6 +2712,9 @@ class PDFPageNumberRemoverGUI:
     def _update_preview(self):
         """更新预览图"""
         if "pdf_scale" not in self._get_selected_funcs():
+            return
+        # 处理中途文档被我们主动放开来腾给写回，这时候别再渲染（跑完会自己补一张）
+        if self.is_processing and self._touching_source:
             return
 
         if not self._preview_doc or self._preview_total_pages == 0:
@@ -3049,6 +3103,16 @@ class PDFPageNumberRemoverGUI:
             output_dir = os.path.join(os.path.dirname(self.input_files[0]), DEFAULT_OUTPUT_DIR_NAME)
             self.output_var.set(output_dir)
             self._render_output_display()
+
+        # 这一趟会不会碰到源文件本身。会的话先放掉自家握着的那份句柄：缩放预览的
+        # _preview_doc 一直开着列表第一本，而它不共享删除，写回时改名和 os.replace
+        # 都会拒绝访问——不关就是自己把自己的源文件锁死。
+        self._touching_source = bool(replace_source) or (
+            bool(output_dir) and self._has_in_place_target(self.input_files, output_dir))
+        if self._touching_source:
+            if self._release_self_handles():
+                self._log("  · 已临时关闭缩放预览，让出源文件占用（处理完成后自动恢复）",
+                          color=Theme.FG_DIM)
 
         self.is_processing = True
         self.btn_start.config(state=tk.DISABLED, bg="#585b70")
@@ -3577,6 +3641,8 @@ class PDFPageNumberRemoverGUI:
         """
         replaced_count = 0
         reasons = {}
+        # 前面某步异常退出时可能留下没 close 的文档句柄，写回之前先回收一次
+        self._release_self_handles()
         self.root.after(0, lambda: self._log("正在替换源文件...", color=Theme.ACCENT))
         backup_dir = self._backup_dir()
 
@@ -3646,12 +3712,14 @@ class PDFPageNumberRemoverGUI:
                                           else "文件被设成“只读”，且去掉只读属性没成功")
                 # 第一次覆盖前，把"当前的内容"（也就是最初的原文件）留一份
                 pristine = self._keep_original(input_file)
+                self._last_over_error = None
                 if self._write_over_source(output_file, input_file, backup_dir, pristine):
                     r["output_file"] = input_file
                     r["replaced"] = True
                     replaced_count += 1
                 else:
-                    reasons[os.path.basename(input_file)] = "几种覆盖方式都没成功"
+                    reasons[os.path.basename(input_file)] = (
+                        self._last_over_error or "改名、就地写入、让路三种办法都没成功")
             except Exception as e:
                 fn = os.path.basename(input_file)
                 reasons[fn] = str(e)
@@ -3752,9 +3820,21 @@ class PDFPageNumberRemoverGUI:
             self.root.after(0, lambda f=shown: self._log(f"  ✓ 已替换源文件: {f}", color=Theme.SUCCESS))
             return True
         except (PermissionError, OSError) as copy_err:
-            # 方案2：源文件被别的程序占住，换不上，只能先让它让路
+            self._last_over_error = str(copy_err)
+            # 目标被谁的句柄挡住了改名（含本程序自己的预览），只能换不换得动名字的办法
             self.root.after(0, lambda f=fn, e=str(copy_err):
-                self._log(f"  ⚠ 直接覆盖失败({e})，尝试让路后写回: {f}", color=Theme.WARNING))
+                self._log(f"  ⚠ 直接覆盖失败({e})，改用就地写入: {f}", color=Theme.WARNING))
+
+        try:
+            # 方案2：不动文件名，把内容整块灌回源文件（占着它的程序共享了写就能成）
+            self._inplace_overwrite(output_file, source_file)
+            self.root.after(0, lambda f=shown: self._log(
+                f"  ✓ 已替换源文件(就地写入): {f}", color=Theme.SUCCESS))
+            return True
+        except (PermissionError, OSError) as inplace_err:
+            self._last_over_error = str(inplace_err)
+            self.root.after(0, lambda f=fn, e=str(inplace_err):
+                self._log(f"  ⚠ 就地写入也不行({e})，再试让路后写回: {f}", color=Theme.WARNING))
 
         import time
         for attempt in range(3):
@@ -4060,6 +4140,11 @@ class PDFPageNumberRemoverGUI:
         self.btn_start.config(state=tk.NORMAL, bg=Theme.ACCENT)
         self.btn_stop.config(state=tk.DISABLED, bg="#585b70")
         self.status_icon.config(fg=Theme.SUCCESS)
+        # 为让出占用而关掉的预览，等文件都写完了再补回来（提前开就又锁上了）
+        self._touching_source = False
+        if self._preview_reopen_pending:
+            self._preview_reopen_pending = False
+            self.root.after(400, self._load_preview_pdf)
 
     def _update_progress(self, progress: float, message: str):
         self.progress_var.set(progress)
